@@ -1,0 +1,1 @@
+{"description":"Teletropa — servidor relay do co-op online (2 jogadores, sala com código).","engines":{"node":">=18"},"main":"server.js","name":"teletropa-coop","scripts":{"start":"node server.js","test":"node test/coop.js"},"version":"1.0.0"}
