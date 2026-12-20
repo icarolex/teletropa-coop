@@ -10,7 +10,13 @@ const crypto = require('crypto');
 const PORT = process.env.PORT || 3000;
 const salas = new Map(); // codigo -> { codigo, host, guest, criadaEm, ultimaAtividade }
 const MAX_MSG = 64 * 1024;
+// Se o jogador sair pro WhatsApp (ou o celular fechar o jogo), a sala
+// fica guardada por 30 min e ele reconecta com o mesmo código/token.
+const TEMPO_GUARDAR_SALA = Number(process.env.COOP_GUARDAR_MS || 30 * 60 * 1000);
 
+function novoToken() {
+  return crypto.randomBytes(18).toString('base64url');
+}
 function novoCodigo() {
   const letras = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
   let c;
@@ -119,15 +125,44 @@ function parceiroDe(conexao) {
   if (!conexao.sala) return null;
   return conexao.papel === 'host' ? conexao.sala.guest : conexao.sala.host;
 }
-function sairDaSala(conexao) {
+function atualizarPrazoDaSala(sala) {
+  const ausencias = [];
+  if (sala.hostToken && !sala.host && sala.hostAusenteDesde) ausencias.push(sala.hostAusenteDesde);
+  if (sala.guestToken && !sala.guest && sala.guestAusenteDesde) ausencias.push(sala.guestAusenteDesde);
+  sala.expiraEm = ausencias.length ? Math.min(...ausencias) + TEMPO_GUARDAR_SALA : null;
+}
+function sairDaSala(conexao, definitivo = false) {
   const sala = conexao.sala;
   if (!sala) return;
+  const papel = conexao.papel;
   const parceiro = parceiroDe(conexao);
-  if (conexao.papel === 'host') sala.host = null; else sala.guest = null;
   conexao.sala = null; conexao.papel = null;
+  sala.ultimaAtividade = Date.now();
+
+  if (!definitivo) {
+    // Queda de conexão / app fechado / ida ao WhatsApp: NÃO apaga a sala.
+    // O lugar continua reservado pro mesmo jogador voltar com o token.
+    if (papel === 'host') { sala.host = null; sala.hostAusenteDesde = Date.now(); }
+    else { sala.guest = null; sala.guestAusenteDesde = Date.now(); }
+    atualizarPrazoDaSala(sala);
+    if (parceiro && parceiro.aberta) parceiro.enviar({ t: 'parceiro-desconectou', papel });
+    return;
+  }
+
+  if (papel === 'host') {
+    // Host saiu de propósito: fecha a sala e avisa o parceiro.
+    if (parceiro && parceiro.aberta) {
+      parceiro.sala = null; parceiro.papel = null;
+      parceiro.enviar({ t: 'sala-fechada' });
+    }
+    salas.delete(sala.codigo);
+    return;
+  }
+  // Guest saiu de propósito: libera o lugar pra outra pessoa entrar.
+  sala.guest = null; sala.guestToken = null; sala.guestAusenteDesde = null;
+  atualizarPrazoDaSala(sala);
   if (parceiro && parceiro.aberta) parceiro.enviar({ t: 'parceiro-saiu' });
-  if (!sala.host && !sala.guest) salas.delete(sala.codigo);
-  else sala.ultimaAtividade = Date.now();
+  if (!sala.host && !sala.hostToken) salas.delete(sala.codigo);
 }
 
 function tratarMensagem(conexao, texto) {
@@ -136,34 +171,72 @@ function tratarMensagem(conexao, texto) {
   if (!msg || typeof msg.t !== 'string') return;
 
   if (msg.t === 'criar') {
-    sairDaSala(conexao);
+    sairDaSala(conexao, true);
     const sala = { codigo: novoCodigo(), host: conexao, guest: null,
+      hostToken: novoToken(), guestToken: null,
+      hostAusenteDesde: null, guestAusenteDesde: null, expiraEm: null,
       criadaEm: Date.now(), ultimaAtividade: Date.now() };
     salas.set(sala.codigo, sala);
     conexao.sala = sala; conexao.papel = 'host';
-    conexao.enviar({ t: 'sala-criada', codigo: sala.codigo, papel: 'host' });
+    conexao.enviar({ t: 'sala-criada', codigo: sala.codigo, papel: 'host',
+      token: sala.hostToken, parceiroPresente: false });
+    return;
+  }
+  if (msg.t === 'reconectar') {
+    const codigo = String(msg.codigo || '').toUpperCase().trim();
+    const papel = msg.papel === 'guest' ? 'guest' : 'host';
+    const sala = salas.get(codigo);
+    const tokenEsperado = sala && (papel === 'host' ? sala.hostToken : sala.guestToken);
+    if (!sala || !tokenEsperado || String(msg.token || '') !== tokenEsperado ||
+        (sala.expiraEm && Date.now() > sala.expiraEm)) {
+      if (sala && sala.expiraEm && Date.now() > sala.expiraEm) salas.delete(codigo);
+      conexao.enviar({ t: 'erro', codigoErro: 'sala-expirada',
+        erro: 'Essa sala expirou. Cria outra sala ou entra com um código novo.' });
+      return;
+    }
+    sairDaSala(conexao, true);
+    const antiga = papel === 'host' ? sala.host : sala.guest;
+    if (antiga && antiga !== conexao) {
+      // A página antiga ainda estava aberta (ex.: voltou do WhatsApp e
+      // recarregou): a conexão nova assume o mesmo lugar.
+      antiga.sala = null; antiga.papel = null; antiga.fechar();
+    }
+    if (papel === 'host') { sala.host = conexao; sala.hostAusenteDesde = null; }
+    else { sala.guest = conexao; sala.guestAusenteDesde = null; }
+    conexao.sala = sala; conexao.papel = papel;
+    sala.ultimaAtividade = Date.now();
+    atualizarPrazoDaSala(sala);
+    const parceiro = parceiroDe(conexao);
+    conexao.enviar({ t: 'reconectou', codigo: sala.codigo, papel,
+      token: tokenEsperado, parceiroPresente: !!(parceiro && parceiro.aberta) });
+    if (parceiro && parceiro.aberta) parceiro.enviar({ t: 'parceiro-reconectou', papel });
     return;
   }
   if (msg.t === 'entrar') {
     const codigo = String(msg.codigo || '').toUpperCase().trim();
     const sala = salas.get(codigo);
-    if (!sala || !sala.host) {
+    if (!sala || (sala.expiraEm && Date.now() > sala.expiraEm)) {
+      if (sala) salas.delete(codigo);
       conexao.enviar({ t: 'erro', erro: 'Sala não encontrada. Confira o código.' });
       return;
     }
-    if (sala.guest) {
+    if (sala.guest || sala.guestToken) {
       conexao.enviar({ t: 'erro', erro: 'Essa sala já tem 2 jogadores.' });
       return;
     }
-    sairDaSala(conexao);
+    sairDaSala(conexao, true);
     sala.guest = conexao;
+    sala.guestToken = novoToken();
+    sala.guestAusenteDesde = null;
     sala.ultimaAtividade = Date.now();
+    atualizarPrazoDaSala(sala);
     conexao.sala = sala; conexao.papel = 'guest';
-    conexao.enviar({ t: 'entrou', codigo: sala.codigo, papel: 'guest' });
-    sala.host.enviar({ t: 'parceiro-entrou' });
+    conexao.enviar({ t: 'entrou', codigo: sala.codigo, papel: 'guest',
+      token: sala.guestToken, parceiroPresente: !!(sala.host && sala.host.aberta) });
+    if (sala.host && sala.host.aberta) sala.host.enviar({ t: 'parceiro-entrou' });
     return;
   }
-  if (msg.t === 'sair') { sairDaSala(conexao); return; }
+  if (msg.t === 'sair') { sairDaSala(conexao, true); return; }
   if (msg.t === 'ping') { conexao.enviar({ t: 'pong' }); return; }
 
   // qualquer outra mensagem: repassa pro parceiro (relay puro)
@@ -202,7 +275,8 @@ servidor.on('upgrade', (req, socket) => {
 setInterval(() => {
   const agora = Date.now();
   for (const [codigo, sala] of salas) {
-    if (agora - sala.ultimaAtividade > 2 * 3600 * 1000) {
+    if ((sala.expiraEm && agora > sala.expiraEm) ||
+        agora - sala.ultimaAtividade > 2 * 3600 * 1000) {
       if (sala.host) sala.host.fechar();
       if (sala.guest) sala.guest.fechar();
       salas.delete(codigo);
